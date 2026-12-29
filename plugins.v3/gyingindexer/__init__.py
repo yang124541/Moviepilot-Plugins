@@ -27,7 +27,7 @@ class GyingIndexer(_PluginBase):
     plugin_name = "观影（GYing）"
     plugin_desc = "为 GYing 提供磁力搜索与清晰度过滤支持。"
     plugin_icon = "https://raw.githubusercontent.com/yang124541/Moviepilot-Plugins/main/icons/GyingIndexer.png"
-    plugin_version = "3.0.4"
+    plugin_version = "3.0.5"
     plugin_author = "yang124541"
     author_url = "https://github.com/yang124541/moviepilot-plugin"
     plugin_config_prefix = "gyingindexer_"
@@ -706,7 +706,6 @@ class GyingIndexer(_PluginBase):
         quality_code_for_filter = tag_code or search_quality_code
         quality_label_for_filter = (
             tag_label
-            or str(self._quality_label_by_code.get(quality_code_for_filter) or "").strip()
             or search_tag_label
         )
         if not self._should_keep_entry(
@@ -739,6 +738,8 @@ class GyingIndexer(_PluginBase):
         search_size_text = str(entry.get("size") or "").strip()
         size_bytes = self._parse_size_bytes(down_size_text, detail_size_text, search_size_text)
         seeds_text = down_item.get("seeds") or entry.get("seeds")
+        peers_text = down_item.get("peers")
+        grabs_text = down_item.get("grabs")
         elapsed_text = str(down_item.get("time") or entry.get("time") or "").strip()
         tag_text = tag_label or search_tag_label
         detail_title = str(detail_data.get("title") or title).strip()
@@ -779,8 +780,8 @@ class GyingIndexer(_PluginBase):
             page_url=detail_url,
             size=size_bytes,
             seeders=self._to_int(seeds_text),
-            peers=0,
-            grabs=0,
+            peers=self._to_int(peers_text),
+            grabs=self._to_int(grabs_text),
             pubdate=None,
             date_elapsed=elapsed_text,
             downloadvolumefactor=0,
@@ -803,12 +804,8 @@ class GyingIndexer(_PluginBase):
         if not child_title:
             return None
         child_quality_code = str(down_item.get("quality") or "").strip().lower()
-        child_quality_label = str(
-            down_item.get("quality_label")
-            or self._quality_label_by_code.get(child_quality_code)
-            or ""
-        ).strip()
-        child_dir = str(down_item.get("dir") or default_dir).strip().lower() or "bt"
+        child_quality_label = str(down_item.get("quality_label") or "").strip()
+        child_dir = self._normalize_resource_dir(down_item.get("dir"), default=default_dir)
         child_detail_url = urljoin(base_url, f"{child_dir}/{child_id}")
         child_hash = str(down_item.get("hash") or "").strip()
         child_detail_data: Dict[str, Any] = {}
@@ -833,6 +830,8 @@ class GyingIndexer(_PluginBase):
         detail_size_text = str(child_detail_data.get("s") or child_detail_data.get("size") or "").strip()
         size_bytes = self._parse_size_bytes(down_size_text, detail_size_text)
         seeds_text = down_item.get("seeds")
+        peers_text = down_item.get("peers")
+        grabs_text = down_item.get("grabs")
         elapsed_text = str(down_item.get("time") or "").strip()
         tag_text = child_quality_label
         detail_title = str(child_detail_data.get("title") or child_title).strip()
@@ -874,8 +873,8 @@ class GyingIndexer(_PluginBase):
             page_url=child_detail_url,
             size=size_bytes,
             seeders=self._to_int(seeds_text),
-            peers=0,
-            grabs=0,
+            peers=self._to_int(peers_text),
+            grabs=self._to_int(grabs_text),
             pubdate=None,
             date_elapsed=elapsed_text,
             downloadvolumefactor=0,
@@ -919,11 +918,7 @@ class GyingIndexer(_PluginBase):
                 if not child_title:
                     continue
                 child_quality_code = str(down_item.get("quality") or "").strip().lower()
-                child_quality_label = str(
-                    down_item.get("quality_label")
-                    or self._quality_label_by_code.get(child_quality_code)
-                    or ""
-                ).strip()
+                child_quality_label = str(down_item.get("quality_label") or "").strip()
                 if not self._should_keep_entry(
                     title=child_title,
                     quality_code=child_quality_code,
@@ -2339,6 +2334,8 @@ class GyingIndexer(_PluginBase):
                 search_data=precise_data if isinstance(precise_data, dict) else {},
                 forced_quality=None
             )
+            if not precise_entries and precise_html:
+                precise_entries = self._extract_entries_from_search_html(precise_html)
 
             for item in precise_entries:
                 key = str(item.get("id") or "").strip()
@@ -2361,6 +2358,8 @@ class GyingIndexer(_PluginBase):
                 search_data=fuzzy_data if isinstance(fuzzy_data, dict) else {},
                 forced_quality=None
             )
+            if not fuzzy_entries and fuzzy_html:
+                fuzzy_entries = self._extract_entries_from_search_html(fuzzy_html)
             for item in fuzzy_entries:
                 key = str(item.get("id") or "").strip()
                 if key and key not in entry_map:
@@ -2368,7 +2367,95 @@ class GyingIndexer(_PluginBase):
                     row_dir = str(row.get("dir") or "").strip().lower()
                     row["__skip_keyword_match"] = row_dir in ("tv", "ac", "mv")
                     entry_map[key] = row
+
+            if not entry_map:
+                suggest_entries = self._fetch_search_suggest_entries(
+                    base_url=base_url,
+                    keyword=query_keyword,
+                    fetcher=getter,
+                )
+                for item in suggest_entries:
+                    key = str(item.get("id") or "").strip()
+                    if key and key not in entry_map:
+                        row = dict(item)
+                        row["__skip_keyword_match"] = False
+                        entry_map[key] = row
         return list(entry_map.values())
+
+    @staticmethod
+    def _extract_entries_from_search_html(html_text: str) -> List[Dict[str, Any]]:
+        """当搜索页未输出 _obj.search 时，从卡片 DOM 提取 mv/tv/ac 条目。"""
+        text = str(html_text or "")
+        if not text:
+            return []
+        entries: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for match in re.finditer(
+            r'<a[^>]*href=["\']/?(mv|tv|ac)/([A-Za-z0-9]+)["\'][^>]*>(.*?)</a>',
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        ):
+            res_dir = str(match.group(1) or "").strip().lower()
+            res_id = str(match.group(2) or "").strip()
+            if not res_id or res_id in seen:
+                continue
+            inner = html.unescape(re.sub(r"<[^>]+>", " ", match.group(3) or ""))
+            inner = re.sub(r"\s+", " ", inner).strip()
+            if not inner:
+                continue
+            year_match = re.search(r"\b((?:19|20)\d{2})\b", inner)
+            year = year_match.group(1) if year_match else ""
+            title = re.sub(r"\(\s*(?:19|20)\d{2}\s*\)", "", inner).strip() or inner
+            seen.add(res_id)
+            entries.append({
+                "id": res_id,
+                "dir": res_dir,
+                "title": title,
+                "size": "",
+                "seeds": 0,
+                "time": "",
+                "tag": "",
+                "quality": "",
+                "year": year,
+            })
+        return entries
+
+    def _fetch_search_suggest_entries(self, base_url: str, keyword: str,
+                                      fetcher: Callable[[str], str]) -> List[Dict[str, Any]]:
+        """回退接口：从 /res/search_suggest 获取电影、剧集、动漫条目。"""
+        url = urljoin(base_url, f"res/search_suggest?q={quote(keyword)}&type=")
+        text = fetcher(url)
+        if not text:
+            return []
+        try:
+            items = json.loads(text)
+        except Exception:
+            return []
+        if not isinstance(items, list):
+            return []
+        entries: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            res_id = str(item.get("id") or "").strip()
+            res_dir = self._normalize_resource_dir(item.get("dir"), default="")
+            title = str(item.get("title") or "").strip()
+            if not res_id or not title or res_dir not in ("mv", "tv", "ac") or res_id in seen:
+                continue
+            seen.add(res_id)
+            entries.append({
+                "id": res_id,
+                "dir": res_dir,
+                "title": title,
+                "size": "",
+                "seeds": 0,
+                "time": "",
+                "tag": "",
+                "quality": "",
+                "year": str(item.get("year") or "").strip(),
+            })
+        return entries
 
     def _expand_search_keywords(self, client: RequestUtils, base_url: str, keyword: str) -> List[str]:
         primary = str(keyword or "").strip()
@@ -2939,9 +3026,19 @@ class GyingIndexer(_PluginBase):
             return "", ""
         return m.group(1).lower(), m.group(2)
 
+    @staticmethod
+    def _normalize_resource_dir(raw_dir: Any, default: str = "bt") -> str:
+        """规范化资源目录；新版 downlist.list.d 为下载数整数，不可当作路径。"""
+        if isinstance(raw_dir, bool) or isinstance(raw_dir, (int, float)):
+            return default
+        text = str(raw_dir or "").strip().lower()
+        if text in ("bt", "mv", "tv", "ac"):
+            return text
+        return default
+
     def _fetch_parent_tag_index(self, client: RequestUtils, base_url: str,
                                 parent_dir: str, parent_id: str) -> Tuple[Dict[str, str], Dict[str, str]]:
-        url = urljoin(base_url, f"res/downurl/{parent_dir}/{parent_id}")
+        url = urljoin(base_url, f"res/downurl/{parent_dir}/{parent_id}?tab=bt")
         text = client.get(url)
         if not text:
             return {}, {}
@@ -2983,7 +3080,7 @@ class GyingIndexer(_PluginBase):
                                    parent_dir: str, parent_id: str,
                                    fetcher: Optional[Callable[[str], str]] = None) -> List[Dict[str, Any]]:
         getter = fetcher or client.get
-        url = urljoin(base_url, f"res/downurl/{parent_dir}/{parent_id}")
+        url = urljoin(base_url, f"res/downurl/{parent_dir}/{parent_id}?tab=bt")
         text = getter(url)
         if not text:
             return []
@@ -3008,8 +3105,8 @@ class GyingIndexer(_PluginBase):
                     continue
                 label_text = str(self._safe_at(names, idx) or "").strip()
                 if label_text:
+                    # 清晰度编码（如 i6/i9/i15）在不同条目中动态映射，仅在当前响应内使用。
                     label_by_code[code_key] = label_text
-                    self._quality_label_by_code[code_key] = label_text
 
         list_obj = downlist.get("list") or {}
         if not isinstance(list_obj, dict):
@@ -3022,7 +3119,8 @@ class GyingIndexer(_PluginBase):
         times = self._as_list(list_obj.get("n"))
         qualities = self._as_list(list_obj.get("p"))
         hashes = self._as_list(list_obj.get("m"))
-        dirs = self._as_list(list_obj.get("d"))
+        dirs_or_peers = self._as_list(list_obj.get("d"))
+        grabs_list = self._as_list(list_obj.get("c"))
 
         entries: List[Dict[str, Any]] = []
         for idx, btid in enumerate(ids):
@@ -3031,12 +3129,23 @@ class GyingIndexer(_PluginBase):
                 continue
             quality_code = str(self._safe_at(qualities, idx) or "").strip().lower()
             quality_label = str(label_by_code.get(quality_code) or "").strip()
+            raw_d = self._safe_at(dirs_or_peers, idx)
+            entry_dir = self._normalize_resource_dir(raw_d, default="bt")
+            peers_val = (
+                self._to_int(raw_d)
+                if isinstance(raw_d, (int, float)) and not isinstance(raw_d, bool)
+                or (isinstance(raw_d, str) and raw_d.strip().isdigit())
+                else 0
+            )
+            grabs_val = self._to_int(self._safe_at(grabs_list, idx))
             entries.append({
                 "id": rid,
-                "dir": str(self._safe_at(dirs, idx) or "bt").strip().lower() or "bt",
+                "dir": entry_dir,
                 "title": str(self._safe_at(titles, idx) or "").strip(),
                 "size": str(self._safe_at(sizes, idx) or "").strip(),
                 "seeds": self._safe_at(seeds, idx),
+                "peers": peers_val,
+                "grabs": grabs_val,
                 "time": str(self._safe_at(times, idx) or "").strip(),
                 "quality": quality_code,
                 "quality_label": quality_label,
@@ -3224,7 +3333,7 @@ class GyingIndexer(_PluginBase):
         返回磁力与可下载链接候选（优先磁力，其次 torrent/媒体直链）。
         """
         getter = fetcher or client.get
-        url = urljoin(base_url, f"res/downurl/{resource_dir}/{resource_id}")
+        url = urljoin(base_url, f"res/downurl/{resource_dir}/{resource_id}?tab=bt")
         text = getter(url)
         if not text:
             return []
