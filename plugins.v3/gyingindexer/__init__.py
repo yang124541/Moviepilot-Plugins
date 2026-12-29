@@ -27,7 +27,7 @@ class GyingIndexer(_PluginBase):
     plugin_name = "观影（GYing）"
     plugin_desc = "为 GYing 提供磁力搜索与清晰度过滤支持。"
     plugin_icon = "https://raw.githubusercontent.com/yang124541/Moviepilot-Plugins/main/icons/GyingIndexer.png"
-    plugin_version = "3.0.5"
+    plugin_version = "3.0.6"
     plugin_author = "yang124541"
     author_url = "https://github.com/yang124541/moviepilot-plugin"
     plugin_config_prefix = "gyingindexer_"
@@ -654,7 +654,7 @@ class GyingIndexer(_PluginBase):
                 down_item = parent_down_entry_map_cache.get(cache_key, {}).get(res_id) or {}
 
         if down_item:
-            res_dir = str(down_item.get("dir") or res_dir).strip().lower() or res_dir
+            res_dir = self._normalize_resource_dir(down_item.get("dir"), default=res_dir)
             title = str(down_item.get("title") or title).strip() or title
             detail_url = urljoin(base_url, f"{res_dir}/{res_id}")
             tag_code = str(down_item.get("quality") or "").strip().lower()
@@ -691,7 +691,7 @@ class GyingIndexer(_PluginBase):
                 with shared_lock:
                     down_item = parent_down_entry_map_cache.get(cache_key, {}).get(res_id) or {}
                 if down_item:
-                    res_dir = str(down_item.get("dir") or res_dir).strip().lower() or res_dir
+                    res_dir = self._normalize_resource_dir(down_item.get("dir"), default=res_dir)
                     title = str(down_item.get("title") or title).strip() or title
                     detail_url = urljoin(base_url, f"{res_dir}/{res_id}")
                     tag_code = str(down_item.get("quality") or "").strip().lower()
@@ -2482,9 +2482,7 @@ class GyingIndexer(_PluginBase):
 
         entries: List[Dict[str, Any]] = []
         for idx, btid in enumerate(ids):
-            row_dir = str(self._safe_at(dirs, idx) or "").strip().lower()
-            if not row_dir:
-                row_dir = "bt"
+            row_dir = self._normalize_resource_dir(self._safe_at(dirs, idx), default="bt")
             title = str(self._safe_at(titles, idx) or "").strip()
             if not title:
                 continue
