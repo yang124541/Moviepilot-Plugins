@@ -27,7 +27,7 @@ class GyingIndexer(_PluginBase):
     plugin_name = "观影（GYing）"
     plugin_desc = "为 GYing 提供磁力搜索与清晰度过滤支持。"
     plugin_icon = "https://raw.githubusercontent.com/yang124541/Moviepilot-Plugins/main/icons/GyingIndexer.png"
-    plugin_version = "3.1.1"
+    plugin_version = "3.1.2"
     plugin_author = "yang124541"
     author_url = "https://github.com/yang124541/moviepilot-plugin"
     plugin_config_prefix = "gyingindexer_"
@@ -1945,9 +1945,23 @@ class GyingIndexer(_PluginBase):
                         return True, new_cookie or cookie, url, body
                     return False, new_cookie or cookie, url, body
 
-                return "_obj.search" in body, cookie, url, body
+                return self._is_search_html_ready(body), cookie, url, body
         except Exception:
             return False, cookie, "", ""
+
+    def _is_search_html_ready(self, body: str) -> bool:
+        text = str(body or "")
+        if not text:
+            return False
+        if (
+            self._is_login_shell(text)
+            or self._is_pow_page(text)
+            or self._is_retired_host_page(text)
+        ):
+            return False
+        if "_obj.search" in text:
+            return True
+        return bool(self._extract_entries_from_search_html(text))
 
     @staticmethod
     def _classify_login_reject(resp_summary: str) -> str:
