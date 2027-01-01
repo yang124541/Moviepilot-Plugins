@@ -27,7 +27,7 @@ class GyingIndexer(_PluginBase):
     plugin_name = "观影（GYing）"
     plugin_desc = "为 GYing 提供磁力搜索与清晰度过滤支持。"
     plugin_icon = "https://raw.githubusercontent.com/yang124541/Moviepilot-Plugins/main/icons/GyingIndexer.png"
-    plugin_version = "3.1.0"
+    plugin_version = "3.1.1"
     plugin_author = "yang124541"
     author_url = "https://github.com/yang124541/moviepilot-plugin"
     plugin_config_prefix = "gyingindexer_"
@@ -44,6 +44,7 @@ class GyingIndexer(_PluginBase):
     _login_username = ""
     _login_password = ""
     _cookie = ""
+    _user_agent = ""
     _plugin_config_cache: Dict[str, Any] = {}
     _detail_concurrency = 6
     _runtime_site_cookies: Dict[str, str] = {}
@@ -53,6 +54,7 @@ class GyingIndexer(_PluginBase):
     _login_failure_cooldown_seconds: float = 120.0
     _login_rate_limit_cooldown_seconds: float = 1800.0
     _last_login_rate_limited: Dict[str, bool] = {}
+    _last_login_already_logged_in: Dict[str, bool] = {}
     _runtime_cookie_lock = threading.RLock()
 
     _default_hosts: Set[str] = {
@@ -124,6 +126,7 @@ class GyingIndexer(_PluginBase):
                 or config.get("password")
                 or ""
             ).strip()
+            self._user_agent = str(config.get("user_agent") or "").strip()
             prev_cookie = self._sanitize_cookie_str(self._cookie or "")
             if "cookie" in config:
                 self._cookie = self._sanitize_cookie_str(config.get("cookie") or "")
@@ -348,6 +351,25 @@ class GyingIndexer(_PluginBase):
                                 "props": {"cols": 12},
                                 "content": [
                                     {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "user_agent",
+                                            "label": "自定义 User-Agent（可选；填与电脑浏览器一致的 UA）",
+                                            "placeholder": "留空使用 MoviePilot 默认 User-Agent",
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
                                         "component": "VTextarea",
                                         "props": {
                                             "model": "extra_hosts",
@@ -371,6 +393,7 @@ class GyingIndexer(_PluginBase):
             "include_original": True,
             "extra_hosts": "",
             "cookie": "",
+            "user_agent": "",
             "login_username": "",
             "login_password": "",
             "detail_concurrency": 6,
@@ -429,11 +452,19 @@ class GyingIndexer(_PluginBase):
             )
 
         timeout = int(site.get("timeout") or 20)
-        ua = site.get("ua") or settings.USER_AGENT
+        if self._user_agent:
+            ua = self._user_agent
+            ua_source = "plugin"
+        elif site.get("ua"):
+            ua = str(site.get("ua")).strip()
+            ua_source = "site"
+        else:
+            ua = settings.USER_AGENT
+            ua_source = "default"
         proxies = settings.PROXY if site.get("proxy") else None
         logger.info(
             f"观影(GYing)开始搜索：关键词='{keyword}'，site_id={site.get('id')}，"
-            f"cookie_src={cookie_source}，cookie_keys=[{cookie_key_hint}]，"
+            f"cookie_src={cookie_source}，ua_src={ua_source}，cookie_keys=[{cookie_key_hint}]，"
             f"过滤开关[1080={self._enable_1080}, 中字1080={self._enable_zh1080}, "
             f"4K={self._enable_4k}, 中字4K={self._enable_zh4k}, 原盘={self._include_original}]"
         )
@@ -1152,6 +1183,7 @@ class GyingIndexer(_PluginBase):
 
         with self._runtime_cookie_lock:
             self._last_login_rate_limited.pop(runtime_key, None)
+            self._last_login_already_logged_in.pop(runtime_key, None)
         refreshed = self._login_and_get_cookie(
             base_url=base_url,
             username=username,
@@ -1164,16 +1196,23 @@ class GyingIndexer(_PluginBase):
         )
         if not refreshed:
             with self._runtime_cookie_lock:
+                already_logged_in = bool(self._last_login_already_logged_in.pop(runtime_key, False))
                 rate_limited = bool(self._last_login_rate_limited.pop(runtime_key, False))
-                cd_sec = (
-                    self._login_rate_limit_cooldown_seconds
-                    if rate_limited
-                    else self._login_failure_cooldown_seconds
-                )
-                self._login_failure_cooldowns[runtime_key] = (
-                    perf_counter() + cd_sec,
-                    login_cred_fp,
-                )
+                if already_logged_in:
+                    self._login_failure_cooldowns.pop(runtime_key, None)
+                else:
+                    cd_sec = (
+                        self._login_rate_limit_cooldown_seconds
+                        if rate_limited
+                        else self._login_failure_cooldown_seconds
+                    )
+                    self._login_failure_cooldowns[runtime_key] = (
+                        perf_counter() + cd_sec,
+                        login_cred_fp,
+                    )
+            if already_logged_in:
+                logger.info("观影(GYing)现有 cookie 仍处于已登录状态，无需重复登录，继续搜索。")
+                return (effective_cookie or cookie), warm_cache
             if rate_limited:
                 logger.warn(
                     f"观影(GYing)账号触发登录风控，已暂停自动登录 {int(cd_sec)}s；"
@@ -1910,6 +1949,17 @@ class GyingIndexer(_PluginBase):
         except Exception:
             return False, cookie, "", ""
 
+    @staticmethod
+    def _classify_login_reject(resp_summary: str) -> str:
+        summary = str(resp_summary or "")
+        if "频繁" in summary or "安全验证" in summary:
+            return "rate_limited"
+        if "已处于登录状态" in summary or "已登录" in summary:
+            return "already_logged_in"
+        if "code=403" in summary:
+            return "rate_limited"
+        return "rejected"
+
     def _login_and_get_cookie(self, base_url: str, username: str, password: str, ua: str,
                               proxies: Optional[Dict[str, str]], timeout: int,
                               existing_cookie: str = "",
@@ -1979,19 +2029,26 @@ class GyingIndexer(_PluginBase):
                                     text = str(resp.text or "")
                                     ok = ("登录成功" in text) or ("\"code\":200" in text) or ("{'code':200}" in text)
                                     resp_summary = re.sub(r"\s+", " ", text)[:80]
-                                if not ok and (
-                                    "code=403" in resp_summary
-                                    or "频繁" in resp_summary
-                                    or "安全验证" in resp_summary
-                                ):
-                                    logger.warn(
-                                        f"观影(GYing)自动登录直登被风控拒绝：root={current_root}，"
-                                        f"resp={resp_summary or '(空)'}"
-                                    )
-                                    if runtime_key:
-                                        with self._runtime_cookie_lock:
-                                            self._last_login_rate_limited[runtime_key] = True
-                                    return ""
+                                if not ok:
+                                    reject_kind = self._classify_login_reject(resp_summary)
+                                    if reject_kind == "already_logged_in":
+                                        logger.info(
+                                            f"观影(GYing)自动登录直登提示已登录：root={current_root}，"
+                                            f"resp={resp_summary or '(空)'}"
+                                        )
+                                        if runtime_key:
+                                            with self._runtime_cookie_lock:
+                                                self._last_login_already_logged_in[runtime_key] = True
+                                        return ""
+                                    if reject_kind == "rate_limited":
+                                        logger.warn(
+                                            f"观影(GYing)自动登录直登被风控拒绝：root={current_root}，"
+                                            f"resp={resp_summary or '(空)'}"
+                                        )
+                                        if runtime_key:
+                                            with self._runtime_cookie_lock:
+                                                self._last_login_rate_limited[runtime_key] = True
+                                        return ""
                                 if ok:
                                     cookie_text = self._merge_cookie_str(
                                         login_cookie,
@@ -2072,16 +2129,21 @@ class GyingIndexer(_PluginBase):
                             ok = ("登录成功" in text) or ("\"code\":200" in text) or ("{'code':200}" in text)
                             resp_summary = re.sub(r"\s+", " ", text)[:80]
                         if not ok:
+                            reject_kind = self._classify_login_reject(resp_summary)
+                            if reject_kind == "already_logged_in":
+                                logger.info(
+                                    f"观影(GYing)自动登录提示已登录：root={current_root}，"
+                                    f"mode={candidate_label}，resp={resp_summary or '(空)'}"
+                                )
+                                if runtime_key:
+                                    with self._runtime_cookie_lock:
+                                        self._last_login_already_logged_in[runtime_key] = True
+                                return ""
                             logger.warn(
                                 f"观影(GYing)自动登录被拒绝：root={current_root}，"
                                 f"mode={candidate_label}，resp={resp_summary or '(空)'}"
                             )
-                            is_rate_limited = (
-                                "code=403" in resp_summary
-                                or "频繁" in resp_summary
-                                or "安全验证" in resp_summary
-                            )
-                            if is_rate_limited:
+                            if reject_kind == "rate_limited":
                                 if runtime_key:
                                     with self._runtime_cookie_lock:
                                         self._last_login_rate_limited[runtime_key] = True
