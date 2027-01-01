@@ -27,7 +27,7 @@ class GyingIndexer(_PluginBase):
     plugin_name = "观影（GYing）"
     plugin_desc = "为 GYing 提供磁力搜索与清晰度过滤支持。"
     plugin_icon = "https://raw.githubusercontent.com/yang124541/Moviepilot-Plugins/main/icons/GyingIndexer.png"
-    plugin_version = "3.0.8"
+    plugin_version = "3.0.9"
     plugin_author = "yang124541"
     author_url = "https://github.com/yang124541/moviepilot-plugin"
     plugin_config_prefix = "gyingindexer_"
@@ -365,9 +365,10 @@ class GyingIndexer(_PluginBase):
             return None
         db_site = self._load_db_site_record()
         if db_site:
+            is_plugin_site = str(site.get("id") or "").strip().lower() == "gying"
             db_cookie = self._sanitize_cookie_str(db_site.get("cookie") or "")
             site_cookie = self._sanitize_cookie_str(site.get("cookie") or "")
-            if db_cookie and (not site_cookie or str(site.get("id") or "").strip().lower() == "gying"):
+            if db_cookie and (not site_cookie or is_plugin_site):
                 site["cookie"] = db_cookie
             if self._numeric_site_id(site.get("id")) is None and db_site.get("id") is not None:
                 site["id"] = db_site["id"]
@@ -375,6 +376,14 @@ class GyingIndexer(_PluginBase):
                 site["ua"] = db_site["ua"]
             if not site.get("url") and db_site.get("url"):
                 site["url"] = db_site["url"]
+            if ("proxy" not in site or is_plugin_site) and db_site.get("proxy") is not None:
+                site["proxy"] = bool(db_site.get("proxy"))
+            if (not site.get("timeout") or is_plugin_site) and db_site.get("timeout"):
+                try:
+                    if int(db_site.get("timeout") or 0) > 0:
+                        site["timeout"] = int(db_site["timeout"])
+                except Exception:
+                    pass
         cookie_keys = self._cookie_key_names(site.get("cookie") or "")
         cookie_key_hint = ",".join(cookie_keys) if cookie_keys else "(空)"
         cookie_source = "db" if db_site and db_site.get("cookie") else "arg"
@@ -1361,10 +1370,24 @@ class GyingIndexer(_PluginBase):
             except Exception:
                 continue
 
-            site_id = self._resolve_db_site_id(oper=oper, site=site)
+            db_row = self._load_db_site_record(oper=oper)
+            site_id = self._numeric_site_id((db_row or {}).get("id"))
+            if site_id is None:
+                site_id = self._resolve_db_site_id(oper=oper, site=site)
+            domain = str((db_row or {}).get("domain") or site.get("domain") or "").strip()
+            if not domain:
+                domain = self._extract_host((db_row or {}).get("url") or site.get("url") or "")
             for method_name in method_candidates:
                 method = getattr(oper, method_name, None)
                 if not callable(method):
+                    continue
+                if method_name == "update_cookie" and domain:
+                    try:
+                        res = method(domain, cookie_text)
+                        if self._is_site_update_success(res):
+                            return True
+                    except Exception:
+                        pass
                     continue
                 if self._try_site_update_method(
                     method=method,
@@ -1382,16 +1405,17 @@ class GyingIndexer(_PluginBase):
         attempts: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
         if has_site_id:
             attempts.extend([
-                ((site_id, cookie_text), {}),
                 ((site_id, patch_data), {}),
-                ((), {"site_id": site_id, "cookie": cookie_text}),
-                ((), {"id": site_id, "cookie": cookie_text}),
-                ((), {"site_id": site_id, "data": patch_data}),
-                ((), {"id": site_id, "data": patch_data}),
+                ((), {"sid": site_id, "payload": patch_data}),
                 ((), {"site_id": site_id, "payload": patch_data}),
                 ((), {"id": site_id, "payload": patch_data}),
+                ((), {"site_id": site_id, "data": patch_data}),
+                ((), {"id": site_id, "data": patch_data}),
                 ((), {"site_id": site_id, "update": patch_data}),
                 ((), {"id": site_id, "update": patch_data}),
+                ((site_id, cookie_text), {}),
+                ((), {"site_id": site_id, "cookie": cookie_text}),
+                ((), {"id": site_id, "cookie": cookie_text}),
             ])
 
         for args, kwargs in attempts:
@@ -1429,6 +1453,8 @@ class GyingIndexer(_PluginBase):
             return True
         if isinstance(result, bool):
             return result
+        if isinstance(result, (tuple, list)):
+            return bool(result[0]) if result else False
         if isinstance(result, (int, float)):
             return int(result) >= 0
         if isinstance(result, dict):
