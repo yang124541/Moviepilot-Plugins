@@ -27,7 +27,7 @@ class GyingIndexer(_PluginBase):
     plugin_name = "观影（GYing）"
     plugin_desc = "为 GYing 提供磁力搜索与清晰度过滤支持。"
     plugin_icon = "https://raw.githubusercontent.com/yang124541/Moviepilot-Plugins/main/icons/GyingIndexer.png"
-    plugin_version = "3.0.7"
+    plugin_version = "3.0.8"
     plugin_author = "yang124541"
     author_url = "https://github.com/yang124541/moviepilot-plugin"
     plugin_config_prefix = "gyingindexer_"
@@ -49,6 +49,8 @@ class GyingIndexer(_PluginBase):
     _runtime_site_base_urls: Dict[str, str] = {}
     _login_failure_cooldowns: Dict[str, Tuple[float, str]] = {}
     _login_failure_cooldown_seconds: float = 120.0
+    _login_rate_limit_cooldown_seconds: float = 1800.0
+    _last_login_rate_limited: Dict[str, bool] = {}
     _runtime_cookie_lock = threading.RLock()
 
     _default_hosts: Set[str] = {
@@ -361,12 +363,33 @@ class GyingIndexer(_PluginBase):
         site = dict(site or self._plugin_site())
         if not self._match_target_site(site):
             return None
+        db_site = self._load_db_site_record()
+        if db_site:
+            db_cookie = self._sanitize_cookie_str(db_site.get("cookie") or "")
+            site_cookie = self._sanitize_cookie_str(site.get("cookie") or "")
+            if db_cookie and (not site_cookie or str(site.get("id") or "").strip().lower() == "gying"):
+                site["cookie"] = db_cookie
+            if self._numeric_site_id(site.get("id")) is None and db_site.get("id") is not None:
+                site["id"] = db_site["id"]
+            if not site.get("ua") and db_site.get("ua"):
+                site["ua"] = db_site["ua"]
+            if not site.get("url") and db_site.get("url"):
+                site["url"] = db_site["url"]
+        cookie_keys = self._cookie_key_names(site.get("cookie") or "")
+        cookie_key_hint = ",".join(cookie_keys) if cookie_keys else "(空)"
+        cookie_source = "db" if db_site and db_site.get("cookie") else "arg"
+        if db_site and cookie_keys and not ({"PHPSESSID", "app_auth"} & set(cookie_keys)):
+            logger.warn(
+                f"观影(GYing)当前站点配置 Cookie 缺少登录态字段（仅含：{cookie_key_hint}），"
+                "请在浏览器登录后更新站点管理中的完整 Cookie。"
+            )
 
         timeout = int(site.get("timeout") or 20)
         ua = site.get("ua") or settings.USER_AGENT
         proxies = settings.PROXY if site.get("proxy") else None
         logger.info(
-            f"观影(GYing)开始搜索：关键词='{keyword}'，"
+            f"观影(GYing)开始搜索：关键词='{keyword}'，site_id={site.get('id')}，"
+            f"cookie_src={cookie_source}，cookie_keys=[{cookie_key_hint}]，"
             f"过滤开关[1080={self._enable_1080}, 中字1080={self._enable_zh1080}, "
             f"4K={self._enable_4k}, 中字4K={self._enable_zh4k}, 原盘={self._include_original}]"
         )
@@ -1083,6 +1106,8 @@ class GyingIndexer(_PluginBase):
             )
             return cookie, warm_cache
 
+        with self._runtime_cookie_lock:
+            self._last_login_rate_limited.pop(runtime_key, None)
         refreshed = self._login_and_get_cookie(
             base_url=base_url,
             username=username,
@@ -1091,16 +1116,31 @@ class GyingIndexer(_PluginBase):
             proxies=proxies,
             timeout=timeout,
             existing_cookie=effective_cookie or cookie,
+            runtime_key=runtime_key,
         )
         if not refreshed:
             with self._runtime_cookie_lock:
+                rate_limited = bool(self._last_login_rate_limited.pop(runtime_key, False))
+                cd_sec = (
+                    self._login_rate_limit_cooldown_seconds
+                    if rate_limited
+                    else self._login_failure_cooldown_seconds
+                )
                 self._login_failure_cooldowns[runtime_key] = (
-                    perf_counter() + self._login_failure_cooldown_seconds,
+                    perf_counter() + cd_sec,
                     login_cred_fp,
+                )
+            if rate_limited:
+                logger.warn(
+                    f"观影(GYing)账号触发登录风控，已暂停自动登录 {int(cd_sec)}s；"
+                    "请在浏览器手动登录完成验证后更新站点管理 Cookie。"
                 )
             logger.warn("观影(GYing)自动登录失败，继续使用现有 cookie 搜索。")
             fallback_cookie = self._normalize_cookie_header(effective_cookie or cookie)
             if fallback_cookie and fallback_cookie != cookie:
+                if self._cookie_drops_auth_keys(cookie, fallback_cookie):
+                    logger.warn("观影(GYing)回退 cookie 缺少原有登录态字段，跳过覆盖以保留现有站点 cookie。")
+                    return cookie, warm_cache
                 site["cookie"] = fallback_cookie
                 self._remember_runtime_site_cookie(
                     site=site, base_url=base_url, cookie=fallback_cookie,
@@ -1210,33 +1250,82 @@ class GyingIndexer(_PluginBase):
 
         return "; ".join(f"{k}={v}" for k, v in parts.items())
 
+    @staticmethod
+    def _cookie_key_names(cookie: str) -> List[str]:
+        normalized = GyingIndexer._normalize_cookie_header(cookie)
+        if not normalized:
+            return []
+        names: List[str] = []
+        for item in normalized.split(";"):
+            token = str(item or "").strip()
+            if "=" not in token:
+                continue
+            name = token.split("=", 1)[0].strip()
+            if name and name not in names:
+                names.append(name)
+        return names
+
+    @staticmethod
+    def _cookie_drops_auth_keys(old_cookie: str, new_cookie: str) -> bool:
+        auth_keys = {"PHPSESSID", "app_auth"}
+        old_present = set(GyingIndexer._cookie_key_names(old_cookie)) & auth_keys
+        if not old_present:
+            return False
+        new_present = set(GyingIndexer._cookie_key_names(new_cookie)) & auth_keys
+        return bool(old_present - new_present)
+
+    def _load_db_site_record(self, oper: Any = None) -> Optional[Dict[str, Any]]:
+        opers: List[Any] = [oper] if oper is not None else []
+        if not opers:
+            for module_name, class_name in (
+                ("app.db.site_oper", "SiteOper"),
+                ("app.db.siteoper", "SiteOper"),
+                ("app.db.site", "SiteOper"),
+            ):
+                try:
+                    module = importlib.import_module(module_name)
+                    oper_cls = getattr(module, class_name, None)
+                    if oper_cls:
+                        opers.append(oper_cls())
+                except Exception:
+                    continue
+        for cur_oper in opers:
+            for getter_name in ("list", "get_all"):
+                getter = getattr(cur_oper, getter_name, None)
+                if not callable(getter):
+                    continue
+                try:
+                    rows = getter() or []
+                except Exception:
+                    continue
+                for row in rows:
+                    if isinstance(row, dict):
+                        row_dict = dict(row)
+                    else:
+                        row_dict = {
+                            "id": getattr(row, "id", None),
+                            "name": getattr(row, "name", None),
+                            "domain": getattr(row, "domain", None),
+                            "url": getattr(row, "url", None),
+                            "cookie": getattr(row, "cookie", None),
+                            "ua": getattr(row, "ua", None),
+                            "proxy": getattr(row, "proxy", None),
+                            "timeout": getattr(row, "timeout", None),
+                        }
+                    if self._match_target_site(row_dict):
+                        return row_dict
+        return None
+
     def _resolve_db_site_id(self, oper: Any, site: dict) -> Any:
         raw_id = site.get("id")
         numeric_id = self._numeric_site_id(raw_id)
         if numeric_id is not None:
             return numeric_id
-        for getter_name in ("list", "get_all"):
-            getter = getattr(oper, getter_name, None)
-            if not callable(getter):
-                continue
-            try:
-                rows = getter() or []
-            except Exception:
-                continue
-            for row in rows:
-                if isinstance(row, dict):
-                    row_dict = row
-                else:
-                    row_dict = {
-                        "id": getattr(row, "id", None),
-                        "name": getattr(row, "name", None),
-                        "domain": getattr(row, "domain", None),
-                        "url": getattr(row, "url", None),
-                    }
-                if self._match_target_site(row_dict):
-                    matched_id = self._numeric_site_id(row_dict.get("id"))
-                    if matched_id is not None:
-                        return matched_id
+        matched = self._load_db_site_record(oper=oper)
+        if matched:
+            matched_id = self._numeric_site_id(matched.get("id"))
+            if matched_id is not None:
+                return matched_id
         return raw_id
 
     def _persist_site_cookie(self, site: dict, cookie: str) -> bool:
@@ -1783,7 +1872,8 @@ class GyingIndexer(_PluginBase):
 
     def _login_and_get_cookie(self, base_url: str, username: str, password: str, ua: str,
                               proxies: Optional[Dict[str, str]], timeout: int,
-                              existing_cookie: str = "") -> str:
+                              existing_cookie: str = "",
+                              runtime_key: str = "") -> str:
         root_candidates = self._build_login_roots(base_url=base_url)
         warmup_target = self._build_search_url(
             base_url=base_url,
@@ -1840,12 +1930,28 @@ class GyingIndexer(_PluginBase):
                             )
                             if resp.ok:
                                 ok = False
+                                resp_summary = ""
                                 try:
                                     obj = resp.json()
                                     ok = int(obj.get("code") or 0) == 200
+                                    resp_summary = f"code={obj.get('code')}, msg={str(obj.get('msg') or obj.get('message') or '')[:80]}"
                                 except Exception:
                                     text = str(resp.text or "")
                                     ok = ("登录成功" in text) or ("\"code\":200" in text) or ("{'code':200}" in text)
+                                    resp_summary = re.sub(r"\s+", " ", text)[:80]
+                                if not ok and (
+                                    "code=403" in resp_summary
+                                    or "频繁" in resp_summary
+                                    or "安全验证" in resp_summary
+                                ):
+                                    logger.warn(
+                                        f"观影(GYing)自动登录直登被风控拒绝：root={current_root}，"
+                                        f"resp={resp_summary or '(空)'}"
+                                    )
+                                    if runtime_key:
+                                        with self._runtime_cookie_lock:
+                                            self._last_login_rate_limited[runtime_key] = True
+                                    return ""
                                 if ok:
                                     cookie_text = self._merge_cookie_str(
                                         login_cookie,
@@ -1930,6 +2036,16 @@ class GyingIndexer(_PluginBase):
                                 f"观影(GYing)自动登录被拒绝：root={current_root}，"
                                 f"mode={candidate_label}，resp={resp_summary or '(空)'}"
                             )
+                            is_rate_limited = (
+                                "code=403" in resp_summary
+                                or "频繁" in resp_summary
+                                or "安全验证" in resp_summary
+                            )
+                            if is_rate_limited:
+                                if runtime_key:
+                                    with self._runtime_cookie_lock:
+                                        self._last_login_rate_limited[runtime_key] = True
+                                return ""
                             continue
                         cookie_text = self._cookie_jar_to_header(session.cookies)
                         if login_cookie:
