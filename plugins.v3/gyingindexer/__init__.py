@@ -27,7 +27,7 @@ class GyingIndexer(_PluginBase):
     plugin_name = "观影（GYing）"
     plugin_desc = "为 GYing 提供磁力搜索与清晰度过滤支持。"
     plugin_icon = "https://raw.githubusercontent.com/yang124541/Moviepilot-Plugins/main/icons/GyingIndexer.png"
-    plugin_version = "3.0.9"
+    plugin_version = "3.1.0"
     plugin_author = "yang124541"
     author_url = "https://github.com/yang124541/moviepilot-plugin"
     plugin_config_prefix = "gyingindexer_"
@@ -43,6 +43,8 @@ class GyingIndexer(_PluginBase):
     _extra_hosts = ""
     _login_username = ""
     _login_password = ""
+    _cookie = ""
+    _plugin_config_cache: Dict[str, Any] = {}
     _detail_concurrency = 6
     _runtime_site_cookies: Dict[str, str] = {}
     _runtime_site_cookie_sources: Dict[str, str] = {}
@@ -108,6 +110,7 @@ class GyingIndexer(_PluginBase):
 
     def init_plugin(self, config: dict = None):
         if config:
+            self._plugin_config_cache = dict(config)
             self._enabled = bool(config.get("enabled"))
             self._include_original = bool(config.get("include_original", True))
             self._extra_hosts = (config.get("extra_hosts") or "").strip()
@@ -121,6 +124,24 @@ class GyingIndexer(_PluginBase):
                 or config.get("password")
                 or ""
             ).strip()
+            prev_cookie = self._sanitize_cookie_str(self._cookie or "")
+            if "cookie" in config:
+                self._cookie = self._sanitize_cookie_str(config.get("cookie") or "")
+                try:
+                    self.save_data("cookie", self._cookie)
+                except Exception:
+                    pass
+            else:
+                try:
+                    saved_cookie = self.get_data("cookie") or ""
+                except Exception:
+                    saved_cookie = ""
+                self._cookie = self._sanitize_cookie_str(saved_cookie)
+            if self._cookie != prev_cookie:
+                with self._runtime_cookie_lock:
+                    self._runtime_site_cookies.clear()
+                    self._runtime_site_cookie_sources.clear()
+                    self._login_failure_cooldowns.clear()
             try:
                 self._detail_concurrency = max(1, min(100, int(config.get("detail_concurrency") or 6)))
             except Exception:
@@ -309,6 +330,26 @@ class GyingIndexer(_PluginBase):
                                     {
                                         "component": "VTextarea",
                                         "props": {
+                                            "model": "cookie",
+                                            "rows": 3,
+                                            "label": "观影 Cookie（优先使用；留空则按账号密码登录，登录成功后自动回填）",
+                                            "placeholder": "browser_verified=...; PHPSESSID=...; app_auth=...",
+                                        },
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
+                                        "component": "VTextarea",
+                                        "props": {
                                             "model": "extra_hosts",
                                             "rows": 3,
                                             "label": "额外域名（每行一个）",
@@ -329,6 +370,7 @@ class GyingIndexer(_PluginBase):
             "enable_zh4k": True,
             "include_original": True,
             "extra_hosts": "",
+            "cookie": "",
             "login_username": "",
             "login_password": "",
             "detail_concurrency": 6,
@@ -363,34 +405,27 @@ class GyingIndexer(_PluginBase):
         site = dict(site or self._plugin_site())
         if not self._match_target_site(site):
             return None
-        db_site = self._load_db_site_record()
-        if db_site:
-            is_plugin_site = str(site.get("id") or "").strip().lower() == "gying"
-            db_cookie = self._sanitize_cookie_str(db_site.get("cookie") or "")
-            site_cookie = self._sanitize_cookie_str(site.get("cookie") or "")
-            if db_cookie and (not site_cookie or is_plugin_site):
-                site["cookie"] = db_cookie
-            if self._numeric_site_id(site.get("id")) is None and db_site.get("id") is not None:
-                site["id"] = db_site["id"]
-            if not site.get("ua") and db_site.get("ua"):
-                site["ua"] = db_site["ua"]
-            if not site.get("url") and db_site.get("url"):
-                site["url"] = db_site["url"]
-            if ("proxy" not in site or is_plugin_site) and db_site.get("proxy") is not None:
-                site["proxy"] = bool(db_site.get("proxy"))
-            if (not site.get("timeout") or is_plugin_site) and db_site.get("timeout"):
-                try:
-                    if int(db_site.get("timeout") or 0) > 0:
-                        site["timeout"] = int(db_site["timeout"])
-                except Exception:
-                    pass
+        plugin_cookie = self._sanitize_cookie_str(self._cookie or "")
+        if not plugin_cookie:
+            try:
+                plugin_cookie = self._sanitize_cookie_str(self.get_data("cookie") or "")
+                if plugin_cookie:
+                    self._cookie = plugin_cookie
+            except Exception:
+                pass
+        if plugin_cookie:
+            site["cookie"] = plugin_cookie
+            cookie_source = "plugin"
+        elif self._sanitize_cookie_str(site.get("cookie") or ""):
+            cookie_source = "arg"
+        else:
+            cookie_source = "empty"
         cookie_keys = self._cookie_key_names(site.get("cookie") or "")
         cookie_key_hint = ",".join(cookie_keys) if cookie_keys else "(空)"
-        cookie_source = "db" if db_site and db_site.get("cookie") else "arg"
-        if db_site and cookie_keys and not ({"PHPSESSID", "app_auth"} & set(cookie_keys)):
+        if cookie_keys and not ({"PHPSESSID", "app_auth"} & set(cookie_keys)):
             logger.warn(
-                f"观影(GYing)当前站点配置 Cookie 缺少登录态字段（仅含：{cookie_key_hint}），"
-                "请在浏览器登录后更新站点管理中的完整 Cookie。"
+                f"观影(GYing)当前插件 Cookie 缺少登录态字段（仅含：{cookie_key_hint}），"
+                "请在插件配置 Cookie 输入框中粘贴登录后的完整 Cookie。"
             )
 
         timeout = int(site.get("timeout") or 20)
@@ -1142,7 +1177,7 @@ class GyingIndexer(_PluginBase):
             if rate_limited:
                 logger.warn(
                     f"观影(GYing)账号触发登录风控，已暂停自动登录 {int(cd_sec)}s；"
-                    "请在浏览器手动登录完成验证后更新站点管理 Cookie。"
+                    "请在浏览器手动登录完成验证后更新插件配置 Cookie。"
                 )
             logger.warn("观影(GYing)自动登录失败，继续使用现有 cookie 搜索。")
             fallback_cookie = self._normalize_cookie_header(effective_cookie or cookie)
@@ -1168,10 +1203,10 @@ class GyingIndexer(_PluginBase):
         )
         persisted = self._persist_site_cookie(site=site, cookie=refreshed)
         if persisted:
-            logger.info("观影(GYing)检测到 cookie 失效，已自动登录并刷新会话，且已回写站点 cookie。")
+            logger.info("观影(GYing)检测到 cookie 失效，已自动登录并刷新会话，且已回写插件 cookie。")
         else:
             logger.info("观影(GYing)检测到 cookie 失效，已自动登录并刷新会话。")
-            logger.warn("观影(GYing)未能回写站点 cookie，本次搜索仍将使用新会话。")
+            logger.warn("观影(GYing)未能回写插件 cookie，本次搜索仍将使用新会话。")
         return refreshed, warm_cache
 
     def _try_solve_pow_standalone(self, base_url: str, ua: str,
@@ -1337,65 +1372,44 @@ class GyingIndexer(_PluginBase):
                 return matched_id
         return raw_id
 
+    def _persist_plugin_cookie(self, cookie: str) -> bool:
+        cookie_text = self._sanitize_cookie_str(cookie)
+        if not cookie_text:
+            return False
+        self._cookie = cookie_text
+        saved_ok = False
+        try:
+            self.save_data("cookie", cookie_text)
+            saved_ok = True
+        except Exception as err:
+            logger.debug(f"观影(GYing)save_data 保存 Cookie 异常：{err}")
+
+        updated_ok = False
+        try:
+            current_cfg = None
+            getter = getattr(self, "get_config", None)
+            if callable(getter):
+                try:
+                    current_cfg = getter()
+                except Exception:
+                    current_cfg = None
+            cfg = dict(current_cfg) if isinstance(current_cfg, dict) else dict(self._plugin_config_cache or {})
+            cfg["cookie"] = cookie_text
+            self._plugin_config_cache = dict(cfg)
+            updater = getattr(self, "update_config", None)
+            if callable(updater):
+                updated_ok = bool(updater(cfg))
+        except Exception as err:
+            logger.debug(f"观影(GYing)update_config 回填 Cookie 异常：{err}")
+        return updated_ok or saved_ok
+
     def _persist_site_cookie(self, site: dict, cookie: str) -> bool:
         cookie_text = self._sanitize_cookie_str(cookie)
-        if not cookie_text or not isinstance(site, dict):
+        if not cookie_text:
             return False
-
-        site["cookie"] = cookie_text
-
-        oper_candidates: List[Tuple[str, str]] = [
-            ("app.db.site_oper", "SiteOper"),
-            ("app.db.siteoper", "SiteOper"),
-            ("app.db.site", "SiteOper"),
-        ]
-        method_candidates: Tuple[str, ...] = (
-            "update_cookie",
-            "update_site_cookie",
-            "save_cookie",
-            "set_cookie",
-            "update",
-            "update_site",
-            "save",
-            "upsert",
-        )
-
-        for module_name, class_name in oper_candidates:
-            try:
-                module = importlib.import_module(module_name)
-                oper_cls = getattr(module, class_name, None)
-                if not oper_cls:
-                    continue
-                oper = oper_cls()
-            except Exception:
-                continue
-
-            db_row = self._load_db_site_record(oper=oper)
-            site_id = self._numeric_site_id((db_row or {}).get("id"))
-            if site_id is None:
-                site_id = self._resolve_db_site_id(oper=oper, site=site)
-            domain = str((db_row or {}).get("domain") or site.get("domain") or "").strip()
-            if not domain:
-                domain = self._extract_host((db_row or {}).get("url") or site.get("url") or "")
-            for method_name in method_candidates:
-                method = getattr(oper, method_name, None)
-                if not callable(method):
-                    continue
-                if method_name == "update_cookie" and domain:
-                    try:
-                        res = method(domain, cookie_text)
-                        if self._is_site_update_success(res):
-                            return True
-                    except Exception:
-                        pass
-                    continue
-                if self._try_site_update_method(
-                    method=method,
-                    site_id=site_id,
-                    cookie_text=cookie_text,
-                ):
-                    return True
-        return False
+        if isinstance(site, dict):
+            site["cookie"] = cookie_text
+        return self._persist_plugin_cookie(cookie_text)
 
     @staticmethod
     def _try_site_update_method(method: Callable[..., Any], site_id: Any,
@@ -2291,12 +2305,20 @@ class GyingIndexer(_PluginBase):
                                 if merged and merged != current_cookie:
                                     with cache_lock:
                                         direct_cookie_state[0] = merged
+                                    old_map = {k: v for item in current_cookie.split(";") if "=" in item for k, v in [map(str.strip, item.split("=", 1))]}
+                                    new_map = {k: v for item in merged.split(";") if "=" in item for k, v in [map(str.strip, item.split("=", 1))]}
+                                    auth_rotated = bool(
+                                        (new_map.get("PHPSESSID") and new_map.get("PHPSESSID") != old_map.get("PHPSESSID"))
+                                        or (new_map.get("app_auth") and new_map.get("app_auth") != old_map.get("app_auth"))
+                                    )
                                     self._remember_runtime_site_cookie(
                                         site=site or {},
                                         base_url=base_url,
                                         cookie=merged,
-                                        source_site_cookie=source_site_cookie,
+                                        source_site_cookie=merged if auth_rotated else source_site_cookie,
                                     )
+                                    if auth_rotated:
+                                        self._persist_plugin_cookie(merged)
                         _record_http_timing(
                             phase="direct",
                             target=target,
