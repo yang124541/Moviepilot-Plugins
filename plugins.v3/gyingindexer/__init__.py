@@ -27,7 +27,7 @@ class GyingIndexer(_PluginBase):
     plugin_name = "观影（GYing）"
     plugin_desc = "为 GYing 提供磁力搜索与清晰度过滤支持。"
     plugin_icon = "https://raw.githubusercontent.com/yang124541/Moviepilot-Plugins/main/icons/GyingIndexer.png"
-    plugin_version = "3.1.2"
+    plugin_version = "3.1.3"
     plugin_author = "yang124541"
     author_url = "https://github.com/yang124541/moviepilot-plugin"
     plugin_config_prefix = "gyingindexer_"
@@ -1941,9 +1941,9 @@ class GyingIndexer(_PluginBase):
                     new_cookie = self._sanitize_cookie_str(
                         self._merge_cookie_str(cookie, self._cookie_jar_to_header(session.cookies))
                     )
-                    if "_obj.search" in body:
-                        return True, new_cookie or cookie, url, body
-                    return False, new_cookie or cookie, url, body
+                    # PoW 已通过：即使重试页未命中 _obj.search（如新版 DOM 结果页），
+                    # 也视为就绪并返回新 cookie，以便上层回写 browser_verified。
+                    return True, new_cookie or cookie, url, body
 
                 return self._is_search_html_ready(body), cookie, url, body
         except Exception:
