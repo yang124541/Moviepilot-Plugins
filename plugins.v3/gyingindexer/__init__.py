@@ -27,7 +27,7 @@ class GyingIndexer(_PluginBase):
     plugin_name = "观影（GYing）"
     plugin_desc = "为 GYing 提供磁力搜索与清晰度过滤支持。"
     plugin_icon = "https://raw.githubusercontent.com/yang124541/Moviepilot-Plugins/main/icons/GyingIndexer.png"
-    plugin_version = "3.1.3"
+    plugin_version = "3.1.4"
     plugin_author = "yang124541"
     author_url = "https://github.com/yang124541/moviepilot-plugin"
     plugin_config_prefix = "gyingindexer_"
@@ -461,6 +461,7 @@ class GyingIndexer(_PluginBase):
         else:
             ua = settings.USER_AGENT
             ua_source = "default"
+        site["ua"] = ua
         proxies = settings.PROXY if site.get("proxy") else None
         logger.info(
             f"观影(GYing)开始搜索：关键词='{keyword}'，site_id={site.get('id')}，"
@@ -512,11 +513,13 @@ class GyingIndexer(_PluginBase):
                 site=site,
             )
             collect_started_at = perf_counter()
+            used_modes: Set[str] = set()
             search_entries = self._collect_search_entries(
                 client=client,
                 base_url=base_url,
                 keyword=keyword,
-                fetcher=guarded_get
+                fetcher=guarded_get,
+                used_modes=used_modes,
             )
             collect_elapsed_ms = (perf_counter() - collect_started_at) * 1000
             logger.debug(
@@ -542,42 +545,54 @@ class GyingIndexer(_PluginBase):
             result_ids: Set[str] = set()
             shared_lock = threading.RLock()
             parent_down_waiters: Dict[str, threading.Event] = {}
-            worker_count = min(len(search_entries), max(1, int(self._detail_concurrency or 1)))
-            ordered_results: Dict[int, Optional[Tuple[str, TorrentInfo]]] = {}
-            pending_child_ids: Set[str] = set()
-            resolved_result_ids: Set[str] = set()
-            outstanding_search_ids: Set[str] = {
-                str(entry.get("id") or "").strip()
-                for entry in search_entries
-                if str(entry.get("id") or "").strip()
-            }
-            task_queue = deque(
-                {
-                    "kind": "search",
-                    "order": index,
-                    "entry": entry,
-                    "resource_id": str(entry.get("id") or "").strip(),
+
+            def _resolve_batch(batch_entries: List[Dict[str, Any]]) -> None:
+                if not batch_entries:
+                    return
+                worker_count = min(len(batch_entries), max(1, int(self._detail_concurrency or 1)))
+                ordered_results: Dict[int, Optional[Tuple[str, TorrentInfo]]] = {}
+                pending_child_ids: Set[str] = set()
+                resolved_result_ids: Set[str] = set()
+                outstanding_search_ids: Set[str] = {
+                    str(entry.get("id") or "").strip()
+                    for entry in batch_entries
+                    if str(entry.get("id") or "").strip()
                 }
-                for index, entry in enumerate(search_entries)
-            )
-            next_order = len(search_entries)
+                task_queue = deque(
+                    {
+                        "kind": "search",
+                        "order": index,
+                        "entry": entry,
+                        "resource_id": str(entry.get("id") or "").strip(),
+                    }
+                    for index, entry in enumerate(batch_entries)
+                )
+                next_order = len(batch_entries)
 
-            def _task_title(task: Dict[str, Any]) -> str:
-                task_kind = str(task.get("kind") or "search").strip().lower()
-                if task_kind == "child":
-                    return str((task.get("down_item") or {}).get("title") or "").strip()
-                return str((task.get("entry") or {}).get("title") or "").strip()
-
-            def _submit_task(executor: ThreadPoolExecutor, task: Dict[str, Any]):
-                task["started_at"] = perf_counter()
-                task_kind = str(task.get("kind") or "search").strip().lower()
-                if task_kind == "child":
+                def _submit_task(executor: ThreadPoolExecutor, task: Dict[str, Any]):
+                    task["started_at"] = perf_counter()
+                    task_kind = str(task.get("kind") or "search").strip().lower()
+                    if task_kind == "child":
+                        return executor.submit(
+                            self._build_child_result_entry,
+                            task["cache_key"],
+                            task["parent_dir"],
+                            task["parent_id"],
+                            task["down_item"],
+                            site,
+                            keyword,
+                            client,
+                            base_url,
+                            guarded_get,
+                            parent_title_cache,
+                            parent_year_cache,
+                            skip_keyword_parent_keys,
+                            shared_lock,
+                            task["default_dir"],
+                        )
                     return executor.submit(
-                        self._build_child_result_entry,
-                        task["cache_key"],
-                        task["parent_dir"],
-                        task["parent_id"],
-                        task["down_item"],
+                        self._build_search_result_entry,
+                        task["entry"],
                         site,
                         keyword,
                         client,
@@ -585,102 +600,119 @@ class GyingIndexer(_PluginBase):
                         guarded_get,
                         parent_title_cache,
                         parent_year_cache,
+                        parent_default_dir,
+                        parent_down_entries_cache,
+                        parent_down_entry_map_cache,
+                        bt_parent_cache,
                         skip_keyword_parent_keys,
+                        parent_down_waiters,
                         shared_lock,
-                        task["default_dir"],
                     )
-                return executor.submit(
-                    self._build_search_result_entry,
-                    task["entry"],
-                    site,
-                    keyword,
-                    client,
-                    base_url,
-                    guarded_get,
-                    parent_title_cache,
-                    parent_year_cache,
-                    parent_default_dir,
-                    parent_down_entries_cache,
-                    parent_down_entry_map_cache,
-                    bt_parent_cache,
-                    skip_keyword_parent_keys,
-                    parent_down_waiters,
-                    shared_lock,
-                )
+
+                with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="gying") as executor:
+                    running_tasks: Dict[Any, Dict[str, Any]] = {}
+                    while task_queue or running_tasks:
+                        while task_queue and len(running_tasks) < worker_count:
+                            task = task_queue.popleft()
+                            running_tasks[_submit_task(executor, task)] = task
+
+                        if not running_tasks:
+                            break
+
+                        done, _ = wait(tuple(running_tasks.keys()), return_when=FIRST_COMPLETED)
+                        for future in done:
+                            task = running_tasks.pop(future)
+                            task_kind = str(task.get("kind") or "search").strip().lower()
+                            task_order = int(task.get("order") or 0)
+                            task_resource_id = str(task.get("resource_id") or "").strip()
+
+                            try:
+                                item = future.result()
+                            except Exception as err:
+                                if task_kind == "child":
+                                    logger.debug(f"观影(GYing)并发处理父级子资源异常：{err}")
+                                else:
+                                    logger.debug(f"观影(GYing)并发处理搜索条目异常：{err}")
+                                item = None
+
+                            ordered_results[task_order] = item
+
+                            if task_kind == "search" and task_resource_id:
+                                outstanding_search_ids.discard(task_resource_id)
+
+                            if item:
+                                resolved_result_ids.add(item[0])
+
+                            if task_kind != "search":
+                                continue
+
+                            pending_children = self._collect_pending_child_tasks(
+                                parent_default_dir=parent_default_dir,
+                                parent_down_entries_cache=parent_down_entries_cache,
+                                outstanding_search_ids=outstanding_search_ids,
+                                pending_child_ids=pending_child_ids,
+                                resolved_result_ids=resolved_result_ids,
+                                shared_lock=shared_lock,
+                            )
+                            for cache_key, parent_dir, parent_id, down_item, default_dir in pending_children:
+                                child_id = str(down_item.get("id") or "").strip()
+                                task_queue.append(
+                                    {
+                                        "kind": "child",
+                                        "order": next_order,
+                                        "resource_id": child_id,
+                                        "cache_key": cache_key,
+                                        "parent_dir": parent_dir,
+                                        "parent_id": parent_id,
+                                        "down_item": down_item,
+                                        "default_dir": default_dir,
+                                    }
+                                )
+                                next_order += 1
+
+                for index in sorted(ordered_results.keys()):
+                    item = ordered_results.get(index)
+                    if not item:
+                        continue
+                    res_id, torrent = item
+                    if res_id in result_ids:
+                        continue
+                    results.append(torrent)
+                    result_ids.add(res_id)
 
             concurrent_started_at = perf_counter()
-            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="gying") as executor:
-                running_tasks: Dict[Any, Dict[str, Any]] = {}
-                while task_queue or running_tasks:
-                    while task_queue and len(running_tasks) < worker_count:
-                        task = task_queue.popleft()
-                        running_tasks[_submit_task(executor, task)] = task
+            queried_entry_ids: Set[str] = {
+                str(entry.get("id") or "").strip()
+                for entry in search_entries
+                if str(entry.get("id") or "").strip()
+            }
+            _resolve_batch(search_entries)
 
-                    if not running_tasks:
-                        break
-
-                    done, _ = wait(tuple(running_tasks.keys()), return_when=FIRST_COMPLETED)
-                    for future in done:
-                        task = running_tasks.pop(future)
-                        task_kind = str(task.get("kind") or "search").strip().lower()
-                        task_order = int(task.get("order") or 0)
-                        task_resource_id = str(task.get("resource_id") or "").strip()
-                        task_elapsed_ms = (perf_counter() - float(task.get("started_at") or perf_counter())) * 1000
-
-                        try:
-                            item = future.result()
-                        except Exception as err:
-                            if task_kind == "child":
-                                logger.debug(f"观影(GYing)并发处理父级子资源异常：{err}")
-                            else:
-                                logger.debug(f"观影(GYing)并发处理搜索条目异常：{err}")
-                            item = None
-
-                        ordered_results[task_order] = item
-
-                        if task_kind == "search" and task_resource_id:
-                            outstanding_search_ids.discard(task_resource_id)
-
-                        if item:
-                            resolved_result_ids.add(item[0])
-
-                        if task_kind != "search":
-                            continue
-
-                        pending_children = self._collect_pending_child_tasks(
-                            parent_default_dir=parent_default_dir,
-                            parent_down_entries_cache=parent_down_entries_cache,
-                            outstanding_search_ids=outstanding_search_ids,
-                            pending_child_ids=pending_child_ids,
-                            resolved_result_ids=resolved_result_ids,
-                            shared_lock=shared_lock,
-                        )
-                        for cache_key, parent_dir, parent_id, down_item, default_dir in pending_children:
-                            child_id = str(down_item.get("id") or "").strip()
-                            task_queue.append(
-                                {
-                                    "kind": "child",
-                                    "order": next_order,
-                                    "resource_id": child_id,
-                                    "cache_key": cache_key,
-                                    "parent_dir": parent_dir,
-                                    "parent_id": parent_id,
-                                    "down_item": down_item,
-                                    "default_dir": default_dir,
-                                }
-                            )
-                            next_order += 1
+            # 若精确搜索（mode=3）命中条目但全部无有效磁力或被清晰度过滤为空，
+            # 自动补查一次模糊搜索（mode=1）及 search_suggest 回退（跳过已查询条目）。
+            if not results and "fuzzy" not in used_modes:
+                fallback_entries = [
+                    entry
+                    for entry in self._collect_search_entries(
+                        client=client,
+                        base_url=base_url,
+                        keyword=keyword,
+                        fetcher=guarded_get,
+                        include_precise=False,
+                        include_fuzzy=True,
+                        include_suggest=True,
+                        used_modes=used_modes,
+                    )
+                    if str(entry.get("id") or "").strip() not in queried_entry_ids
+                ]
+                if fallback_entries:
+                    logger.info(
+                        f"观影(GYing)精确搜索无有效磁力，回退模糊搜索补充条目数={len(fallback_entries)}。"
+                    )
+                    search_video_count += len(fallback_entries)
+                    _resolve_batch(fallback_entries)
 
             concurrent_elapsed_ms = (perf_counter() - concurrent_started_at) * 1000
-            for index in sorted(ordered_results.keys()):
-                item = ordered_results.get(index)
-                if not item:
-                    continue
-                res_id, torrent = item
-                if res_id in result_ids:
-                    continue
-                results.append(torrent)
-                result_ids.add(res_id)
 
             total_elapsed_ms = (perf_counter() - total_started_at) * 1000
             logger.debug(
@@ -2643,59 +2675,129 @@ class GyingIndexer(_PluginBase):
             query += f"&page={page_value}"
         return urljoin(base_url, query)
 
+    @staticmethod
+    def _has_next_search_page(html_text: str, search_data: Any,
+                              current_page: int, page_entry_count: int) -> bool:
+        if page_entry_count <= 0:
+            return False
+        if isinstance(search_data, dict):
+            for key in ("pages", "page_count", "total_pages", "max_page"):
+                val = search_data.get(key)
+                if val is not None:
+                    try:
+                        total_pages = int(val)
+                        if total_pages > 0:
+                            return current_page < total_pages
+                    except Exception:
+                        pass
+            total = search_data.get("total") or search_data.get("count")
+            per_page = search_data.get("limit") or search_data.get("page_size") or search_data.get("per_page")
+            if total is not None and per_page is not None:
+                try:
+                    if int(per_page) > 0 and int(total) >= 0:
+                        return (current_page * int(per_page)) < int(total)
+                except Exception:
+                    pass
+        next_page = current_page + 1
+        if re.search(rf'[?&]page={next_page}(?:[&#"\'\s]|$)', str(html_text or ""), flags=re.IGNORECASE):
+            return True
+        return page_entry_count >= 20
+
+    def _fetch_search_mode_entries(self, base_url: str, query_keyword: str,
+                                   mode: str, getter: Callable[[str], str],
+                                   max_pages: int = 2) -> List[Dict[str, Any]]:
+        collected: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
+        for page_no in range(1, max(1, int(max_pages)) + 1):
+            url = self._build_search_url(
+                base_url=base_url,
+                keyword=query_keyword,
+                mode=mode,
+                page_no=page_no,
+            )
+            page_html = getter(url)
+            if not page_html:
+                break
+            page_data = self._extract_js_object(page_html, "_obj.search")
+            page_entries = self._extract_entries_from_search(
+                search_data=page_data if isinstance(page_data, dict) else {},
+                forced_quality=None,
+            )
+            if not page_entries:
+                page_entries = self._extract_entries_from_search_html(page_html)
+            if not page_entries:
+                break
+            added = 0
+            for item in page_entries:
+                key = str(item.get("id") or "").strip()
+                if not key or key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                collected.append(item)
+                added += 1
+            if added == 0 or page_no >= max_pages:
+                break
+            if not self._has_next_search_page(
+                html_text=page_html,
+                search_data=page_data,
+                current_page=page_no,
+                page_entry_count=len(page_entries),
+            ):
+                break
+        return collected
+
     def _collect_search_entries(self, client: RequestUtils, base_url: str, keyword: str,
-                                fetcher: Optional[Callable[[str], str]] = None) -> List[Dict[str, Any]]:
+                                fetcher: Optional[Callable[[str], str]] = None,
+                                include_precise: bool = True,
+                                include_fuzzy: bool = True,
+                                include_suggest: bool = True,
+                                used_modes: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         entry_map: Dict[str, Dict[str, Any]] = {}
         keyword_plan = self._expand_search_keywords(client=client, base_url=base_url, keyword=keyword)
         getter = fetcher or client.get
 
         for query_keyword in keyword_plan:
-            precise_url = self._build_search_url(
-                base_url=base_url,
-                keyword=query_keyword,
-                mode="precise"
-            )
-            precise_html = getter(precise_url)
-            precise_data = self._extract_js_object(precise_html, "_obj.search") if precise_html else None
-            precise_entries = self._extract_entries_from_search(
-                search_data=precise_data if isinstance(precise_data, dict) else {},
-                forced_quality=None
-            )
-            if not precise_entries and precise_html:
-                precise_entries = self._extract_entries_from_search_html(precise_html)
+            if include_precise:
+                if used_modes is not None:
+                    used_modes.add("precise")
+                precise_entries = self._fetch_search_mode_entries(
+                    base_url=base_url,
+                    query_keyword=query_keyword,
+                    mode="precise",
+                    getter=getter,
+                    max_pages=2,
+                )
+                for item in precise_entries:
+                    key = str(item.get("id") or "").strip()
+                    if key and key not in entry_map:
+                        row = dict(item)
+                        row["__skip_keyword_match"] = False
+                        entry_map[key] = row
 
-            for item in precise_entries:
-                key = str(item.get("id") or "").strip()
-                if key and key not in entry_map:
-                    row = dict(item)
-                    row["__skip_keyword_match"] = False
-                    entry_map[key] = row
+                if precise_entries:
+                    continue
 
-            if precise_entries:
-                continue
+            if include_fuzzy:
+                if used_modes is not None:
+                    used_modes.add("fuzzy")
+                fuzzy_entries = self._fetch_search_mode_entries(
+                    base_url=base_url,
+                    query_keyword=query_keyword,
+                    mode="fuzzy",
+                    getter=getter,
+                    max_pages=2,
+                )
+                for item in fuzzy_entries:
+                    key = str(item.get("id") or "").strip()
+                    if key and key not in entry_map:
+                        row = dict(item)
+                        row_dir = str(row.get("dir") or "").strip().lower()
+                        row["__skip_keyword_match"] = row_dir in ("tv", "ac", "mv")
+                        entry_map[key] = row
 
-            fuzzy_url = self._build_search_url(
-                base_url=base_url,
-                keyword=query_keyword,
-                mode="fuzzy"
-            )
-            fuzzy_html = getter(fuzzy_url)
-            fuzzy_data = self._extract_js_object(fuzzy_html, "_obj.search") if fuzzy_html else None
-            fuzzy_entries = self._extract_entries_from_search(
-                search_data=fuzzy_data if isinstance(fuzzy_data, dict) else {},
-                forced_quality=None
-            )
-            if not fuzzy_entries and fuzzy_html:
-                fuzzy_entries = self._extract_entries_from_search_html(fuzzy_html)
-            for item in fuzzy_entries:
-                key = str(item.get("id") or "").strip()
-                if key and key not in entry_map:
-                    row = dict(item)
-                    row_dir = str(row.get("dir") or "").strip().lower()
-                    row["__skip_keyword_match"] = row_dir in ("tv", "ac", "mv")
-                    entry_map[key] = row
-
-            if not entry_map:
+            if include_suggest and not entry_map:
+                if used_modes is not None:
+                    used_modes.add("suggest")
                 suggest_entries = self._fetch_search_suggest_entries(
                     base_url=base_url,
                     keyword=query_keyword,
@@ -3377,46 +3479,6 @@ class GyingIndexer(_PluginBase):
         if text in ("bt", "mv", "tv", "ac"):
             return text
         return default
-
-    def _fetch_parent_tag_index(self, client: RequestUtils, base_url: str,
-                                parent_dir: str, parent_id: str) -> Tuple[Dict[str, str], Dict[str, str]]:
-        url = urljoin(base_url, f"res/downurl/{parent_dir}/{parent_id}?tab=bt")
-        text = client.get(url)
-        if not text:
-            return {}, {}
-
-        try:
-            obj = json.loads(text)
-        except Exception:
-            return {}, {}
-
-        downlist = obj.get("downlist") if isinstance(obj, dict) else None
-        if not isinstance(downlist, dict):
-            return {}, {}
-
-        label_by_code: Dict[str, str] = {}
-        type_obj = downlist.get("type") or {}
-        if isinstance(type_obj, dict):
-            names = self._as_list(type_obj.get("a"))
-            codes = self._as_list(type_obj.get("b"))
-            for idx, code in enumerate(codes):
-                code_key = str(code or "").strip().lower()
-                if not code_key:
-                    continue
-                label_by_code[code_key] = str(self._safe_at(names, idx) or "").strip()
-
-        tag_by_bt: Dict[str, str] = {}
-        list_obj = downlist.get("list") or {}
-        if isinstance(list_obj, dict):
-            bt_ids = self._as_list(list_obj.get("u"))
-            tag_codes = self._as_list(list_obj.get("p"))
-            for idx, bt_id in enumerate(bt_ids):
-                bt_key = str(bt_id or "").strip()
-                if not bt_key:
-                    continue
-                tag_by_bt[bt_key] = str(self._safe_at(tag_codes, idx) or "").strip().lower()
-
-        return tag_by_bt, label_by_code
 
     def _fetch_parent_down_entries(self, client: RequestUtils, base_url: str,
                                    parent_dir: str, parent_id: str,
